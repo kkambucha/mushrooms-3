@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Mushrooms — interactive installer for nginx + 3x-ui (VLESS XHTTP + Reality selfsteal)
+# Target: Ubuntu 20.04+ (Debian-compatible)
+# Usage: sudo bash install.sh
+#
+# No domain → MINIMAL: clean 3x-ui panel only.
+# Domain given → FULL (other fields optional, generated when empty):
+#   :443 Xray VLESS XHTTP + Reality (target: nginx site on 127.0.0.1:8443)
+#   :2096 HTTPS subscription; one client attached to all inbounds;
+#   reserve VLESS TLS TCP (disabled) + WS (enabled).
+# Tunnel traffic to RU names and geoip:ru is dropped (blackhole).
+# Reapply drop rules only: sudo REAPPLY_BLOCK=1 bash install.sh
+# Always install on a clean server.
+
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEPLOY_DIR="${DEPLOY_DIR:-/opt/mushrooms}"
+
+# shellcheck source=lib/common.sh
+source "${REPO_DIR}/lib/common.sh"
+# shellcheck source=lib/reality.sh
+source "${REPO_DIR}/lib/reality.sh"
+# shellcheck source=lib/logs.sh
+source "${REPO_DIR}/lib/logs.sh"
+# shellcheck source=lib/ask.sh
+source "${REPO_DIR}/lib/ask.sh"
+# shellcheck source=lib/deps.sh
+source "${REPO_DIR}/lib/deps.sh"
+# shellcheck source=lib/certs.sh
+source "${REPO_DIR}/lib/certs.sh"
+# shellcheck source=lib/compose.sh
+source "${REPO_DIR}/lib/compose.sh"
+# shellcheck source=lib/panel.sh
+source "${REPO_DIR}/lib/panel.sh"
+# shellcheck source=lib/inbounds.sh
+source "${REPO_DIR}/lib/inbounds.sh"
+# shellcheck source=lib/summary.sh
+source "${REPO_DIR}/lib/summary.sh"
+# shellcheck source=lib/block.sh
+source "${REPO_DIR}/lib/block.sh"
+# shellcheck source=lib/geoip.sh
+source "${REPO_DIR}/lib/geoip.sh"
+
+main() {
+  require_root
+  check_ubuntu
+
+  if [[ "${REAPPLY_BLOCK:-0}" == "1" ]]; then
+    reapply_block_main
+    return 0
+  fi
+
+  echo
+  echo "╔══════════════════════════════════════════════╗"
+  echo "║  Mushrooms installer — 3x-ui                 ║"
+  echo "╚══════════════════════════════════════════════╝"
+  echo
+  echo "Source (this script): ${REPO_DIR}"
+  echo "Runtime (after success): ${DEPLOY_DIR}"
+  echo "  → /opt/mushrooms is created only after dependencies succeed."
+  echo
+
+  ask_config
+  install_deps
+  stop_conflicting_web
+  configure_ufw
+
+  if [[ -d "${DEPLOY_DIR}/data/db" ]] && [[ -n "$(ls -A "${DEPLOY_DIR}/data/db" 2>/dev/null || true)" ]]; then
+    warn "Existing panel database found at ${DEPLOY_DIR}/data/db"
+    warn "Admin password will be reset to wizard values via CLI (no need to know the old password)."
+    prompt "Continue anyway?" "yes"
+    [[ "${REPLY,,}" == "yes" || "${REPLY,,}" == "y" ]] || die "Aborted — remove ${DEPLOY_DIR}/data/db for a clean DB"
+  fi
+
+  prepare_deploy_dir
+
+  # Domain given (FULL): nginx serves the site only on 127.0.0.1:8443 (Reality target), :443 is Xray.
+  if [[ "${ENABLE_SITE}" == "true" ]]; then
+    if [[ "$CERT_MODE" == "paste" ]]; then
+      remove_cert_renew_hook
+      write_pasted_certs
+      build_nginx_https
+      compose_up
+    else
+      write_self_signed_placeholder
+      build_nginx_http_only
+      compose_up
+      sleep 2
+      issue_letsencrypt
+      build_nginx_https
+      compose_restart_nginx
+      install_cert_renew_hook
+    fi
+  else
+    remove_cert_renew_hook
+    compose_up
+  fi
+
+  cd "${DEPLOY_DIR}"
+  docker compose up -d --remove-orphans
+  wait_for_panel
+
+  panel_init_cookie
+  trap panel_cleanup_cookie EXIT
+
+  # Always force wizard credentials via CLI — do not guess admin/admin
+  panel_force_credentials
+
+  panel_set_xray_log_quiet
+
+  if [[ "${INSTALL_MODE}" == "full" ]]; then
+    panel_configure_subscription
+    create_inbounds
+    verify_selfsteal_site
+    verify_subscription_https
+  else
+    log "MINIMAL mode — skipping inbound/subscription API setup (configure in the panel UI)"
+  fi
+
+  block_apply
+  # DEPLOY.txt must exist before the geoip script restarts Xray via the panel API.
+  write_summary
+  install_geoip_updater
+
+  log "Done. Deploy directory: ${DEPLOY_DIR}"
+  log "Next: cd ${DEPLOY_DIR} && docker compose ps"
+}
+
+main "$@"
