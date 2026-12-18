@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Idempotent RF drop rules inside the 3x-ui Xray template.
 # DNS block is left untouched. Matched RU names and geoip:ru go to blackhole.
+# domainStrategy IPIfNonMatch: if no name rule matches, resolve the domain and check geoip:ru.
 
 block_merge_template() {
   local tpl="$1" dns_before dns_after merged
@@ -14,6 +15,7 @@ block_merge_template() {
       end
     )
     | .routing = (.routing // {rules: []})
+    | .routing.domainStrategy = "IPIfNonMatch"
     | .routing.rules = (
         [(.routing.rules // [])[] | select((.ruleTag // "") | startswith("mushrooms-ru-block") | not)]
         + [
@@ -32,6 +34,8 @@ block_merge_template() {
     || die "blocked outbound missing"
   echo "$merged" | jq -e '.outbounds[] | select(.tag == "blocked") | .protocol == "blackhole"' >/dev/null \
     || die "blocked outbound is not blackhole"
+  echo "$merged" | jq -e '.routing.domainStrategy == "IPIfNonMatch"' >/dev/null \
+    || die "routing domainStrategy is not IPIfNonMatch"
   printf '%s' "$merged"
 }
 
@@ -43,7 +47,7 @@ block_apply() {
   panel_xray_template_set "$new_tpl" || die "Cannot save Xray template with RF drop rules"
   panel_restart_xray || die "Xray restart failed after RF drop apply"
   sleep 2
-  log "RF drop saved (dns unchanged; RU names and geoip:ru -> blocked; rest -> direct)"
+  log "RF drop saved (dns unchanged; IPIfNonMatch; RU names and geoip:ru -> blocked; rest -> direct)"
 }
 
 # Load admin user/pass written by write_summary (DEPLOY.txt).
